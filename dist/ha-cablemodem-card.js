@@ -1,6 +1,6 @@
 /* Cable modem health card for Home Assistant, for the cable_modem_monitor integration. */
 (() => {
-const VERSION = '0.1.0';
+const VERSION = '0.2.0';
 const TYPE = 'cable-modem-health-card';
 const DOMAIN = 'cable_modem_monitor';
 const DAY = 86400;
@@ -14,7 +14,24 @@ const DEFAULTS = {
   upstream_problem_min: 30, upstream_problem_max: 55,
   errors_watch: 100, errors_problem: 1000,
 };
+/* Parts of the expanded view, in display order. */
+const PARTS = {
+  downstream: 'Downstream power', snr: 'SNR', upstream: 'Upstream power',
+  errors: 'Uncorrected errors', status: 'Status, uptime and latency', table: 'Table of all channels',
+};
+const COLOURS = ['power', 'snr', 'error', 'good', 'watch', 'problem'];
+const SCHEMES = {
+  default: ['#378add', '#2fcc71', '#ff4658', '#2fcc71', '#ffc008', '#ff4658'],
+  theme: ['var(--primary-color)', 'var(--success-color)', 'var(--error-color)', 'var(--success-color)', 'var(--warning-color)', 'var(--error-color)'],
+  /* Okabe-Ito */
+  colorblind: ['#56b4e9', '#cc79a7', '#d55e00', '#56b4e9', '#f0e442', '#d55e00'],
+};
+const ICONS = ['icon_healthy', 'icon_watch', 'icon_unhealthy'];
 const LABELS = {
+  show: 'Elements to show', color_scheme: 'Color scheme', colors: 'Custom colors', icons: 'Icons',
+  icon_healthy: 'Healthy', icon_watch: 'Needs watching', icon_unhealthy: 'Unhealthy',
+  color_power: 'Power', color_snr: 'SNR', color_error: 'Uncorrected errors',
+  color_good: 'Healthy', color_watch: 'Needs watching', color_problem: 'Unhealthy',
   device_id: 'Cable modem', name: 'Name', expanded: 'Start expanded', limits: 'Limits',
   history_days: 'Days of error history',
   power_watch: 'Downstream power: watch beyond ±', power_problem: 'Downstream power: problem beyond ±',
@@ -22,6 +39,9 @@ const LABELS = {
   upstream_watch_min: 'Upstream power: watch below', upstream_watch_max: 'Upstream power: watch above',
   upstream_problem_min: 'Upstream power: problem below', upstream_problem_max: 'Upstream power: problem above',
   errors_watch: 'Uncorrected errors in 24 h: watch from', errors_problem: 'Uncorrected errors in 24 h: problem from',
+};
+const HELP = {
+  show: 'Shown when the card is expanded. The verdict always uses all the data. If this was never set, everything is shown.',
 };
 const UNITS = {
   history_days: 'days', power_watch: 'dBmV', power_problem: 'dBmV', snr_watch: 'dB', snr_problem: 'dB',
@@ -44,17 +64,22 @@ const STATUS = {
 const esc = s => String(s).replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
 const num = v => (v === null || v === undefined || v === '' ? NaN : Number(v));
 const ok = Number.isFinite;
+/* A color from the picker ([r, g, b]) or from YAML ('#rrggbb'), as CSS. */
+function cssColour(v) {
+  if (Array.isArray(v) && v.length === 3 && v.every(n => Number.isInteger(n) && n >= 0 && n <= 255)) return 'rgb(' + v.join() + ')';
+  return typeof v === 'string' && /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(v) ? v : null;
+}
 const plural = (n, w) => n + ' ' + w + (n === 1 ? '' : 's');
 
 const STYLE = `
-:host{--cm-power:var(--cable-modem-power-color,#378add);--cm-snr:var(--cable-modem-snr-color,#2fcc71);--cm-error:var(--cable-modem-error-color,#ff4658);
---cm-good:var(--cable-modem-good-color,#2fcc71);--cm-watch:var(--cable-modem-watch-color,#ffc008);--cm-problem:var(--cable-modem-problem-color,#ff4658);
---cm-ink:var(--primary-text-color);--cm-ink2:var(--secondary-text-color);--cm-grid:var(--divider-color);--cm-bg:var(--ha-card-background,var(--card-background-color))}
+:host{--cm-ink:var(--primary-text-color);--cm-ink2:var(--secondary-text-color);--cm-grid:var(--divider-color);--cm-bg:var(--ha-card-background,var(--card-background-color))}
 ha-card{padding:16px;color:var(--cm-ink);font-size:14px;line-height:1.4}
 h2,h3{margin:0;font:inherit}
 .head{display:flex;gap:14px;align-items:center;width:100%;padding:0;border:0;border-radius:6px;background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}
 .head:focus-visible,summary:focus-visible{outline:2px solid var(--cm-power);outline-offset:6px}
+.head:disabled{cursor:default}
 .icon{flex:none;width:36px;height:36px}
+span.icon{display:flex;align-items:center;justify-content:center;border-radius:50%;--mdc-icon-size:22px}
 .chev{flex:none;width:24px;height:24px;margin-left:auto;transition:transform .15s}
 .head[aria-expanded=true] .chev{transform:rotate(180deg)}
 .vt span{display:block}.name,.why{color:var(--cm-ink2)}.why{margin-top:2px}
@@ -86,13 +111,15 @@ const hline = (y, label, limit) =>
 const hit = (x, y, w, h, tip, key, entity) =>
   '<rect class="hit" tabindex="0" x="' + x + '" y="' + y + '" width="' + w + '" height="' + h + '" data-k="' + esc(key) + '"' +
   (entity ? ' role="button" data-e="' + esc(entity) + '"' : ' role="img"') + ' data-t="' + esc(tip) + '" aria-label="' + esc(tip) + '"/>';
-const plot = (h, label, inner) =>
-  '<div class="plot"><svg viewBox="0 0 ' + W + ' ' + h + '" role="group" aria-label="' + esc(label) + '">' + inner + '</svg></div>';
+const plot = (h, label, inner, top = 0) =>
+  '<div class="plot"><svg viewBox="0 ' + top + ' ' + W + ' ' + h + '" role="group" aria-label="' + esc(label) + '">' + inner + '</svg></div>';
 
-function icon(level) {
+function icon(level, custom) {
+  const ink = level === 2 ? '#fff' : '#0b0b0b';
+  if (custom) return '<span class="icon" style="background:' + LEVEL[level] + ';color:' + ink + '"><ha-icon icon="' + esc(custom) + '"></ha-icon></span>';
   const path = ['M10 18.5l5.5 5.5L26 13', 'M18 9v11M18 26v.1', 'M12 12l12 12M24 12L12 24', 'M11 18h14'][level];
   return '<svg class="icon" viewBox="0 0 36 36" aria-hidden="true"><circle cx="18" cy="18" r="18" fill="' + LEVEL[level] +
-    '"/><path fill="none" stroke="' + (level === 2 ? '#fff' : '#0b0b0b') + '" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" d="' + path + '"/></svg>';
+    '"/><path fill="none" stroke="' + ink + '" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" d="' + path + '"/></svg>';
 }
 
 /* History rows to [time, value], without unavailable and unknown. */
@@ -115,7 +142,7 @@ class CableModemHealthCard extends HTMLElement {
     this._seen = new Map();
   }
 
-  static getStubConfig() { return {}; }
+  static getStubConfig() { return {show: Object.keys(PARTS)}; }
 
   static getConfigForm() {
     const number = name => ({name, selector: {number: {mode: 'box', step: 'any', unit_of_measurement: UNITS[name]}}});
@@ -124,10 +151,19 @@ class CableModemHealthCard extends HTMLElement {
         {name: 'device_id', selector: {device: {integration: DOMAIN}}},
         {name: 'name', selector: {text: {}}},
         {name: 'expanded', selector: {boolean: {}}},
+        {name: 'show', selector: {select: {multiple: true, mode: 'list', options: Object.entries(PARTS).map(([value, label]) => ({value, label}))}}},
+        {name: 'color_scheme', selector: {select: {mode: 'dropdown', options: [
+          {value: 'default', label: 'Default'}, {value: 'theme', label: 'Home Assistant theme'},
+          {value: 'colorblind', label: 'Color-blind friendly'}, {value: 'custom', label: 'Custom'},
+        ]}}},
+        {name: 'colors', type: 'expandable', flatten: true, title: 'Custom colors (used by the Custom scheme)', schema: [
+          {name: '', type: 'grid', schema: COLOURS.map(c => ({name: 'color_' + c, selector: {color_rgb: {}}}))},
+        ]},
+        {name: 'icons', type: 'expandable', flatten: true, title: 'Icons', schema: ICONS.map(name => ({name, selector: {icon: {}}}))},
         {name: 'limits', type: 'expandable', flatten: true, title: 'Limits', schema: Object.keys(DEFAULTS).map(number)},
       ],
       computeLabel: s => LABELS[s.name] || s.name,
-      computeHelper: s => (s.name in DEFAULTS ? 'Default: ' + DEFAULTS[s.name] : undefined),
+      computeHelper: s => (s.name in DEFAULTS ? 'Default: ' + DEFAULTS[s.name] : HELP[s.name]),
     };
   }
 
@@ -139,6 +175,21 @@ class CableModemHealthCard extends HTMLElement {
       limits[k] = v;
     }
     if (limits.history_days < 1 || limits.history_days > 90) throw new Error('history_days must be from 1 to 90');
+    const show = config.show ?? Object.keys(PARTS);
+    if (!Array.isArray(show) || show.some(p => !(p in PARTS))) throw new Error('show must be a list of: ' + Object.keys(PARTS).join(', '));
+    const scheme = config.color_scheme || 'default';
+    if (scheme !== 'custom' && !Object.hasOwn(SCHEMES, scheme)) throw new Error('color_scheme must be one of: ' + Object.keys(SCHEMES).join(', ') + ', custom');
+    const colours = COLOURS.map((c, i) => {
+      const v = config['color_' + c], css = cssColour(v);
+      if (v && !css) throw new Error('color_' + c + " must be [red, green, blue] or '#rrggbb'");
+      if (scheme === 'custom' && css) return css;
+      return 'var(--cable-modem-' + c + '-color,' + (SCHEMES[scheme] || SCHEMES.default)[i] + ')';
+    });
+    for (const k of ICONS) {
+      if (config[k] && !/^[\w-]+:[\w-]+$/.test(config[k])) throw new Error(k + ' must be an icon name such as mdi:check-circle');
+    }
+    COLOURS.forEach((c, i) => this.style.setProperty('--cm-' + c, colours[i]));
+    this._show = new Set(show);
     this._config = config;
     this._limits = limits;
     this._open = undefined;
@@ -345,6 +396,7 @@ class CableModemHealthCard extends HTMLElement {
   _storageKey() { return TYPE + ':' + this._model.device; }
 
   _isOpen() {
+    if (!this._show.size) return false;
     if (this._open === undefined) {
       let saved = null;
       try { saved = localStorage.getItem(this._storageKey()); } catch (e) { /* storage blocked */ }
@@ -362,6 +414,7 @@ class CableModemHealthCard extends HTMLElement {
   _build() {
     this.shadowRoot.innerHTML = '<style>' + STYLE + '</style><ha-card><h2><button class="head" aria-controls="body"></button></h2><div class="body" id="body"></div></ha-card>';
     this._head = this.shadowRoot.querySelector('.head');
+    this._headHtml = undefined;
     this._body = this.shadowRoot.querySelector('.body');
     this._head.addEventListener('click', () => this._toggle());
     const show = e => this._tip(e.target.closest?.('.hit'));
@@ -398,16 +451,20 @@ class CableModemHealthCard extends HTMLElement {
     if (!this._body) this._build();
     const s = this._snapshot(), v = this._verdict(s), open = this._isOpen();
     const name = this._config.name || this._hass.devices?.[this._model.device]?.name_by_user || this._hass.devices?.[this._model.device]?.name || 'Cable Modem';
+    this._head.disabled = !this._show.size;
     this._head.setAttribute('aria-expanded', open);
-    this._head.innerHTML = icon(v.level) + '<span class="vt"><span class="name">' + esc(name) + '</span><span class="verdict">' + esc(v.title) +
-      '</span><span class="why">' + esc(v.why) + '</span></span><svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path fill="none" stroke="var(--cm-ink2)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M6 9l6 6 6-6"/></svg>';
+    const head = icon(v.level, this._config[ICONS[v.level]]) + '<span class="vt"><span class="name">' + esc(name) + '</span><span class="verdict">' + esc(v.title) +
+      '</span><span class="why">' + esc(v.why) + '</span></span>' + (this._show.size ? '<svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path fill="none" stroke="var(--cm-ink2)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M6 9l6 6 6-6"/></svg>' : '');
+    if (head !== this._headHtml) this._head.innerHTML = this._headHtml = head;
     this._body.hidden = !open;
     if (!open) { this._body.innerHTML = ''; return; }
     /* A redraw keeps the open table and the focused or hovered mark. */
     const table = this._body.querySelector('details')?.open, tipKey = this._tipEl?.parentElement && this._body.querySelector('.hit:hover')?.dataset.k;
     const active = this.shadowRoot.activeElement, focusKey = active?.dataset?.k, onSummary = active?.tagName === 'SUMMARY';
     this._tip();
-    this._body.innerHTML = this._downstream(s) + this._upstream(s) + this._errorChart(s) + this._footer(s) + this._table(s, table);
+    const on = p => this._show.has(p);
+    this._body.innerHTML = (on('downstream') || on('snr') ? this._downstream(s) : '') + (on('upstream') ? this._upstream(s) : '') +
+      (on('errors') ? this._errorChart(s) : '') + (on('status') ? this._footer(s) : '') + (on('table') ? this._table(s, table) : '');
     const find = k => [...this._body.querySelectorAll('.hit')].find(e => e.dataset.k === k);
     if (focusKey) find(focusKey)?.focus({preventScroll: true});
     else if (onSummary) this._body.querySelector('summary')?.focus({preventScroll: true});
@@ -426,35 +483,41 @@ class CableModemHealthCard extends HTMLElement {
     const step = (X1 - X0) / n, x = i => X0 + step * (i + 0.5), r = Math.max(2, Math.min(4, step / 2 - 1));
     const reach = Math.max(l.power_problem, ...s.ds.flatMap(c => c.powerRange.map(Math.abs)));
     const P = v => 70 - (v / reach) * 51;
-    const withSnr = s.ds.filter(c => c.snr !== null);
+    const power = this._show.has('downstream'), withSnr = this._show.has('snr') ? s.ds.filter(c => c.snr !== null) : [];
+    if (!power && !withSnr.length) return '<p class="note">No SNR reported.</p>';
     const low = Math.min(l.snr_problem, ...withSnr.map(c => c.snrRange[0])), high = Math.max(44, ...withSnr.map(c => c.snrRange[1]));
     const S = v => 209 - ((v - low) / (high - low)) * 49;
     const mark = (i, range, f, v, c) => '<line x1="' + x(i) + '" x2="' + x(i) + '" y1="' + f(range[0]) + '" y2="' + f(range[1]) + '" stroke="' + c +
       '" stroke-opacity=".4" stroke-width="' + r + '" stroke-linecap="round"/><circle cx="' + x(i) + '" cy="' + f(v) + '" r="' + r + '" fill="' + c + '" stroke="var(--cm-bg)" stroke-width="1"/>';
     const lim = l.power_problem, bottom = withSnr.length ? 236 : 150;
-    let g = hline(P(lim), lim, true) + hline(P(0), '0') + hline(P(-lim), '−' + lim, true) +
+    let g = !power ? '' : hline(P(lim), lim, true) + hline(P(0), '0') + hline(P(-lim), '−' + lim, true) +
       '<text x="' + (X0 + 2) + '" y="' + (P(-lim) - 6) + '">Power limits ±' + lim + ' dBmV</text>';
     if (withSnr.length) {
-      g += '<circle cx="5" cy="146" r="5" fill="var(--cm-snr)"/><text class="t" x="18" y="150">SNR (dB)</text>' + (low < 37 ? hline(S(40), '40') : '') + hline(S(l.snr_problem), l.snr_problem, true) +
+      g += (power ? '<circle cx="5" cy="146" r="5" fill="var(--cm-snr)"/><text class="t" x="18" y="150">SNR (dB)</text>' : '') + (low < 37 ? hline(S(40), '40') : '') + hline(S(l.snr_problem), l.snr_problem, true) +
         '<text x="' + (X0 + 2) + '" y="' + (S(l.snr_problem) - 6) + '">SNR minimum ' + l.snr_problem + ' dB</text>';
     }
     s.ds.forEach((c, i) => {
-      g += mark(i, c.powerRange, P, c.power, colour(this._powerLevel(c.power), 'var(--cm-power)'));
-      if (c.snr !== null) g += mark(i, c.snrRange, S, c.snr, colour(this._snrLevel(c), 'var(--cm-snr)'));
+      if (power) g += mark(i, c.powerRange, P, c.power, colour(this._powerLevel(c.power), 'var(--cm-power)'));
+      if (withSnr.length && c.snr !== null) g += mark(i, c.snrRange, S, c.snr, colour(this._snrLevel(c), 'var(--cm-snr)'));
     });
     const end = c => this._where(c) + (c.type.startsWith('ofdm') ? ' (OFDM)' : '');
     g += '<text x="' + X0 + '" y="' + (bottom - 6) + '">' + esc(end(s.ds[0])) + '</text>' +
       (n > 1 ? '<text x="' + X1 + '" y="' + (bottom - 6) + '" text-anchor="end">' + esc(end(s.ds[n - 1])) + '</text>' : '');
+    const top = power ? 0 : 152;
     s.ds.forEach((c, i) => {
       const tip = this._where(c) + ', ' + (c.type.toUpperCase() + ' channel ' + c.id).trim() +
         '\nPower ' + c.power + ' dBmV (24 h: ' + c.powerRange.join(' to ') + ')' +
         (c.snr === null ? '' : '\nSNR ' + c.snr + ' dB (24 h: ' + c.snrRange.join(' to ') + ')') +
         (c.errors === null ? '' : '\nUncorrected, 24 h: ' + this._n(c.errors));
-      g += hit(x(i) - step / 2, 8, step, bottom - 28, tip, c.key, c.entity);
+      g += hit(x(i) - step / 2, top + 8, step, bottom - 28 - top, tip, c.key, c.entity);
     });
+    if (!power) {
+      const q = withSnr.map(c => c.snr);
+      return this._section('var(--cm-snr)', 'SNR (dB)', plural(n, 'channel') + ', ' + Math.min(...q) + ' to ' + Math.max(...q)) + plot(bottom - top, 'SNR by frequency', g, top);
+    }
     const p = s.ds.map(c => c.power);
     return this._section('var(--cm-power)', 'Downstream power (dBmV)', plural(n, 'channel') + ', ' + Math.min(...p) + ' to ' + Math.max(...p)) +
-      plot(bottom, 'Downstream power and SNR by frequency', g);
+      plot(bottom, withSnr.length ? 'Downstream power and SNR by frequency' : 'Downstream power by frequency', g);
   }
 
   _upstream(s) {
